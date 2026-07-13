@@ -26,9 +26,32 @@ const S_IFMT = 0o170000;
 const S_IFDIR = 0o040000;
 const S_IFLNK = 0o120000;
 
+// Only types we are willing to hand the browser to render. Everything else is
+// served as an opaque download, so a remote file can never be interpreted as
+// markup on our origin.
+const INLINE_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+};
+
+function contentType(name: string): string {
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  return INLINE_TYPES[ext] ?? 'application/octet-stream';
+}
+
 const app = express();
 app.use(cors());
-app.use(express.json());
+// The editor PUTs whole files back as JSON, so the default 100kb cap is too small.
+app.use(express.json({ limit: '12mb' }));
 
 const upload = multer({
   dest: tmpdir(),
@@ -203,7 +226,10 @@ app.post(
       return;
     }
     const args = paths.map((p) => shellQuote(remotePath(session, p))).join(' ');
-    await execOrThrow(session, `rm -rf -- ${args}`);
+    // Undoing a mkdir asks for a non-recursive delete, so that it refuses to
+    // remove a directory the user has since put something into.
+    const recursive = req.body?.recursive !== false;
+    await execOrThrow(session, recursive ? `rm -rf -- ${args}` : `rmdir -- ${args}`);
     res.json({ ok: true });
   }),
 );
@@ -247,6 +273,14 @@ app.get(
       `${disposition}; filename*=UTF-8''${encodeURIComponent(name)}`,
     );
 
+    // An SVG has to be typed image/svg+xml or the browser will not render it in
+    // an <img>. That same type would let a hostile SVG from the remote host run
+    // script on our origin if it were opened as a top-level document, so the
+    // response is sandboxed into a null origin and sniffing is turned off.
+    res.setHeader('Content-Type', contentType(name));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+
     const stream = session.sftp.createReadStream(target);
     stream.on('error', (err: Error) => {
       if (!res.headersSent) res.status(500).json({ error: err.message });
@@ -281,12 +315,40 @@ app.get(
       stream.on('close', resolve);
     });
 
+    const buffer = Buffer.concat(chunks);
     res.json({
       path: target,
-      content: Buffer.concat(chunks).toString('utf8'),
+      content: buffer.toString('utf8'),
       truncated: info.size > size,
       size: info.size,
+      // A NUL byte means this is not text; the editor refuses to save it back.
+      binary: buffer.includes(0),
     });
+  }),
+);
+
+app.post(
+  '/api/save',
+  requireSession,
+  asyncRoute(async (req, res) => {
+    const session = req.session!;
+    const target = remotePath(session, req.body?.path);
+    const content = req.body?.content;
+    if (typeof content !== 'string') {
+      res.status(400).json({ error: 'content must be a string' });
+      return;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      // Opening with 'w' truncates but keeps the existing file's permissions.
+      const write = session.sftp.createWriteStream(target);
+      write.on('error', reject);
+      write.on('close', () => resolve());
+      write.end(Buffer.from(content, 'utf8'));
+    });
+
+    const info = await stat(session, target);
+    res.json({ ok: true, path: target, size: info.size });
   }),
 );
 

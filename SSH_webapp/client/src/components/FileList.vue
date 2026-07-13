@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { formatDate, formatMode, formatSize, iconColor, iconFor } from '../files';
-import type { RemoteFile } from '../types';
+import type { RemoteFile, ViewMode } from '../types';
 
 defineProps<{
   files: RemoteFile[];
   loading: boolean;
-  selected: RemoteFile | null;
+  selected: Set<string>;
   cutPaths: string[];
+  view: ViewMode;
 }>();
 
 const emit = defineEmits<{
-  select: [RemoteFile];
+  select: [RemoteFile, MouseEvent];
   open: [RemoteFile];
   menu: [MouseEvent, RemoteFile];
 }>();
@@ -34,6 +35,35 @@ const emit = defineEmits<{
       <p class="mt-1 text-xs">Drop files anywhere to upload</p>
     </div>
 
+    <!-- Grid -->
+    <div
+      v-else-if="view === 'grid'"
+      class="grid grid-cols-[repeat(auto-fill,minmax(116px,1fr))] gap-1.5 p-3"
+    >
+      <div
+        v-for="file in files"
+        :key="file.path"
+        :title="file.name"
+        class="flex cursor-pointer flex-col items-center gap-2 rounded-lg border px-2 py-4 transition select-none"
+        :class="[
+          selected.has(file.path)
+            ? 'border-emerald-500/50 bg-emerald-500/10'
+            : 'border-transparent hover:bg-slate-900',
+          cutPaths.includes(file.path) ? 'opacity-40' : '',
+        ]"
+        @click="emit('select', file, $event)"
+        @dblclick="emit('open', file)"
+        @contextmenu.prevent.stop="emit('menu', $event, file)"
+      >
+        <v-icon :name="iconFor(file)" :class="iconColor(file)" scale="2.1" />
+        <span class="w-full truncate text-center text-xs text-slate-300">{{ file.name }}</span>
+        <span class="text-[10px] text-slate-600">
+          {{ file.isDirectory ? '—' : formatSize(file.size) }}
+        </span>
+      </div>
+    </div>
+
+    <!-- List -->
     <table v-else class="w-full border-collapse text-sm">
       <thead class="sticky top-0 z-[1] bg-slate-900 text-xs text-slate-500">
         <tr class="border-b border-slate-800">
@@ -51,10 +81,10 @@ const emit = defineEmits<{
           :key="file.path"
           class="cursor-pointer border-b border-slate-900 transition select-none"
           :class="[
-            selected?.path === file.path ? 'bg-emerald-500/10' : 'hover:bg-slate-900',
+            selected.has(file.path) ? 'bg-emerald-500/10' : 'hover:bg-slate-900',
             cutPaths.includes(file.path) ? 'opacity-40' : '',
           ]"
-          @click="emit('select', file)"
+          @click="emit('select', file, $event)"
           @dblclick="emit('open', file)"
           @contextmenu.prevent.stop="emit('menu', $event, file)"
         >

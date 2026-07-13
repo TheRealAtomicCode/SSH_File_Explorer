@@ -1,4 +1,5 @@
-import type { RemoteFile } from './types';
+import { openWithMap } from './prefs';
+import type { FileApp, RemoteFile } from './types';
 
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif']);
 const CODE = new Set([
@@ -11,10 +12,44 @@ const ARCHIVE = new Set(['zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'rar', '7z', 'd
 const AUDIO = new Set(['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac']);
 const VIDEO = new Set(['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv']);
 
+// Extension-less files you would reach for nano to edit. Dotfiles (.bashrc) and
+// anything else without an extension are treated as text anyway, so this list
+// only needs the names that would otherwise be ambiguous.
+const NANO_NAMES = new Set([
+  'makefile', 'dockerfile', 'jenkinsfile', 'vagrantfile', 'gemfile', 'rakefile', 'procfile',
+  'readme', 'license', 'licence', 'changelog', 'authors', 'contributing', 'notice', 'todo',
+  'crontab', 'fstab', 'hosts', 'passwd', 'group', 'sudoers', 'shadow', 'hostname',
+  'sshd_config', 'ssh_config', 'known_hosts', 'authorized_keys', 'motd', 'issue',
+  'resolv.conf', 'nginx.conf', 'my.cnf', 'php.ini', 'inputrc', 'profile', 'bashrc',
+]);
+
 export function extension(name: string): string {
   const dot = name.lastIndexOf('.');
   if (dot <= 0) return '';
   return name.slice(dot + 1).toLowerCase();
+}
+
+/** The key an "open with" preference is remembered under: the extension, or the
+ *  bare filename for extension-less files like `Dockerfile`. */
+export function typeKey(file: RemoteFile): string {
+  return extension(file.name) || file.name.toLowerCase();
+}
+
+export function typeLabel(file: RemoteFile): string {
+  const ext = extension(file.name);
+  return ext ? `.${ext}` : file.name;
+}
+
+/** What this file opens in when the user has expressed no preference. */
+export function defaultApp(file: RemoteFile): FileApp {
+  if (isImage(file)) return 'image';
+  if (isText(file) || NANO_NAMES.has(file.name.toLowerCase())) return 'editor';
+  return 'download';
+}
+
+/** The remembered choice for this file type, falling back to the default. */
+export function appFor(file: RemoteFile): FileApp {
+  return openWithMap()[typeKey(file)] ?? defaultApp(file);
 }
 
 export function isImage(file: RemoteFile): boolean {

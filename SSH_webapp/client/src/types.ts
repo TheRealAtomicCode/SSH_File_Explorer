@@ -34,7 +34,19 @@ export interface TextContent {
   content: string;
   truncated: boolean;
   size: number;
+  binary: boolean;
 }
+
+export type FileApp = 'editor' | 'image' | 'download';
+
+export type ViewMode = 'list' | 'grid';
+
+/** Operations we can reverse. Deleting shells out to `rm -rf`, so it is absent here. */
+export type UndoEntry =
+  | { type: 'rename'; from: string; to: string }
+  | { type: 'move'; moves: { from: string; to: string }[] }
+  | { type: 'copy'; created: string[] }
+  | { type: 'mkdir'; path: string };
 
 export type ClipboardMode = 'copy' | 'cut';
 

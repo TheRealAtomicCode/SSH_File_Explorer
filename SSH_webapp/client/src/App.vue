@@ -5,13 +5,25 @@ import type { UploadItem } from './api';
 import ConnectPanel from './components/ConnectPanel.vue';
 import ContextMenu from './components/ContextMenu.vue';
 import FileList from './components/FileList.vue';
+import ImageViewer from './components/ImageViewer.vue';
 import PathBar from './components/PathBar.vue';
-import PreviewModal from './components/PreviewModal.vue';
 import PromptDialog from './components/PromptDialog.vue';
+import ShortcutHelp from './components/ShortcutHelp.vue';
+import TextEditor from './components/TextEditor.vue';
 import UploadPanel from './components/UploadPanel.vue';
 import { itemsFromDrop } from './dnd';
-import { cdCommand, copyToClipboard, isImage, isText } from './files';
-import type { Clipboard, Credentials, RemoteFile, Session, Toast } from './types';
+import { appFor, cdCommand, copyToClipboard, typeKey, typeLabel } from './files';
+import * as prefs from './prefs';
+import type {
+  Clipboard,
+  Credentials,
+  FileApp,
+  RemoteFile,
+  Session,
+  Toast,
+  UndoEntry,
+  ViewMode,
+} from './types';
 
 const session = ref<Session | null>(null);
 const connecting = ref(false);
@@ -21,11 +33,17 @@ const cwd = ref('/');
 const parent = ref<string | null>(null);
 const files = ref<RemoteFile[]>([]);
 const loading = ref(false);
-const selected = ref<RemoteFile | null>(null);
+
+const selectedPaths = ref<Set<string>>(new Set());
+const anchor = ref(-1);
 
 const clipboard = ref<Clipboard | null>(null);
-const preview = ref<RemoteFile | null>(null);
+const undoStack = ref<UndoEntry[]>([]);
+
+const editorFile = ref<RemoteFile | null>(null);
+const imageFile = ref<RemoteFile | null>(null);
 const menu = ref<{ x: number; y: number; file: RemoteFile | null } | null>(null);
+const helpOpen = ref(false);
 const prompt = ref<{
   title: string;
   label: string;
@@ -40,16 +58,27 @@ const uploading = ref(false);
 const progress = ref(0);
 const dragging = ref(false);
 
+const view = ref<ViewMode>(prefs.viewMode());
 const isFullscreen = ref(false);
 const toasts = ref<Toast[]>([]);
 let toastId = 0;
 let dragDepth = 0;
 
+const join = (dir: string, name: string) => `${dir === '/' ? '' : dir}/${name}`;
+const dirname = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
+const basename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+const selectedFiles = computed(() => files.value.filter((f) => selectedPaths.value.has(f.path)));
+const onlySelected = computed(() =>
+  selectedFiles.value.length === 1 ? selectedFiles.value[0] : null,
+);
 const cutPaths = computed(() =>
   clipboard.value?.mode === 'cut' ? clipboard.value.files.map((f) => f.path) : [],
 );
-
-const join = (dir: string, name: string) => `${dir === '/' ? '' : dir}/${name}`;
+/** While any of these are up, the browser's own keys take over. */
+const modalOpen = computed(() =>
+  Boolean(editorFile.value || imageFile.value || prompt.value || uploadOpen.value || helpOpen.value),
+);
 
 function notify(message: string, kind: Toast['kind'] = 'ok') {
   const toast = { id: toastId++, kind, message };
@@ -59,15 +88,19 @@ function notify(message: string, kind: Toast['kind'] = 'ok') {
   }, 4000);
 }
 
+function fail(err: unknown) {
+  const message = (err as Error).message;
+  notify(message, 'error');
+  if (message.includes('Not connected')) session.value = null;
+}
+
 /** Every remote call funnels through here so failures surface as one toast. */
 async function run(action: () => Promise<void>, success?: string) {
   try {
     await action();
     if (success) notify(success);
   } catch (err) {
-    const message = (err as Error).message;
-    notify(message, 'error');
-    if (message.includes('Not connected')) session.value = null;
+    fail(err);
   }
 }
 
@@ -78,11 +111,10 @@ async function load(path: string) {
     cwd.value = listing.path;
     parent.value = listing.parent;
     files.value = listing.files;
-    selected.value = null;
+    selectedPaths.value = new Set();
+    anchor.value = -1;
   } catch (err) {
-    const message = (err as Error).message;
-    notify(message, 'error');
-    if (message.includes('Not connected')) session.value = null;
+    fail(err);
   } finally {
     loading.value = false;
   }
@@ -98,6 +130,104 @@ watch(
   },
   { immediate: true },
 );
+
+// ---------------------------------------------------------------- selection
+
+function onSelect(file: RemoteFile, event: MouseEvent) {
+  const index = files.value.indexOf(file);
+  const next = new Set(selectedPaths.value);
+
+  if (event.ctrlKey || event.metaKey) {
+    if (next.has(file.path)) next.delete(file.path);
+    else next.add(file.path);
+    anchor.value = index;
+  } else if (event.shiftKey && anchor.value >= 0) {
+    const [from, to] = [anchor.value, index].sort((a, b) => a - b);
+    next.clear();
+    for (const item of files.value.slice(from, to + 1)) next.add(item.path);
+  } else {
+    next.clear();
+    next.add(file.path);
+    anchor.value = index;
+  }
+  selectedPaths.value = next;
+}
+
+function selectAll() {
+  selectedPaths.value = new Set(files.value.map((f) => f.path));
+}
+
+/** Arrow keys walk the listing, optionally extending the selection. */
+function step(delta: number, extend: boolean) {
+  if (!files.value.length) return;
+  const current = onlySelected.value ? files.value.indexOf(onlySelected.value) : anchor.value;
+  const index = Math.min(files.value.length - 1, Math.max(0, current + delta));
+  const file = files.value[index];
+  if (!file) return;
+
+  if (extend) {
+    const next = new Set(selectedPaths.value);
+    next.add(file.path);
+    selectedPaths.value = next;
+  } else {
+    selectedPaths.value = new Set([file.path]);
+    anchor.value = index;
+  }
+}
+
+// ------------------------------------------------------------------- undo
+
+function pushUndo(entry: UndoEntry) {
+  undoStack.value = [...undoStack.value.slice(-19), entry];
+}
+
+function undoLabel(entry: UndoEntry): string {
+  switch (entry.type) {
+    case 'rename':
+      return `Renamed back to ${basename(entry.from)}`;
+    case 'move':
+      return `Moved ${entry.moves.length} item(s) back`;
+    case 'copy':
+      return `Removed ${entry.created.length} copied item(s)`;
+    case 'mkdir':
+      return `Removed folder ${basename(entry.path)}`;
+  }
+}
+
+async function undo() {
+  const entry = undoStack.value.at(-1);
+  if (!entry) {
+    notify('Nothing to undo');
+    return;
+  }
+
+  try {
+    if (entry.type === 'rename') {
+      await api.rename(entry.to, basename(entry.from));
+    } else if (entry.type === 'copy') {
+      // `created` holds only paths the paste brought into being, never one it
+      // overwrote, so undoing a copy can't destroy a pre-existing file.
+      if (entry.created.length) await api.remove(entry.created);
+    } else if (entry.type === 'mkdir') {
+      await api.remove([entry.path], false);
+    } else {
+      const groups = new Map<string, string[]>();
+      for (const move of entry.moves) {
+        const dir = dirname(move.from);
+        groups.set(dir, [...(groups.get(dir) ?? []), move.to]);
+      }
+      for (const [dir, paths] of groups) await api.paste(paths, dir, 'cut');
+    }
+
+    undoStack.value = undoStack.value.slice(0, -1); // only on success
+    notify(undoLabel(entry));
+    await load(cwd.value);
+  } catch (err) {
+    fail(err);
+  }
+}
+
+// ------------------------------------------------------------ file actions
 
 async function onConnect(credentials: Credentials) {
   connecting.value = true;
@@ -117,16 +247,36 @@ async function onDisconnect() {
   session.value = null;
   files.value = [];
   clipboard.value = null;
+  undoStack.value = [];
 }
 
 function open(file: RemoteFile) {
-  if (file.isDirectory) return load(file.path);
-  if (isImage(file) || isText(file)) {
-    preview.value = file;
+  if (file.isDirectory) {
+    load(file.path);
     return;
   }
-  download(file);
+  openWith(file, appFor(file));
 }
+
+/** `remember` persists the choice for this file type in localStorage. */
+function openWith(file: RemoteFile, app: FileApp, remember = false) {
+  if (remember) {
+    prefs.rememberOpenWith(typeKey(file), app);
+    notify(`${typeLabel(file)} files now open in ${APP_NAMES[app]}`);
+  }
+  imageFile.value = null;
+  editorFile.value = null;
+
+  if (app === 'image') imageFile.value = file;
+  else if (app === 'editor') editorFile.value = file;
+  else download(file);
+}
+
+const APP_NAMES: Record<FileApp, string> = {
+  editor: 'the text editor',
+  image: 'the image viewer',
+  download: 'downloads',
+};
 
 function download(file: RemoteFile) {
   const link = document.createElement('a');
@@ -143,7 +293,9 @@ function askRename(file: RemoteFile) {
     confirmText: 'Rename',
     action: (name) =>
       run(async () => {
+        const to = join(dirname(file.path), name);
         await api.rename(file.path, name);
+        pushUndo({ type: 'rename', from: file.path, to });
         await load(cwd.value);
       }, `Renamed to ${name}`),
   };
@@ -157,7 +309,9 @@ function askNewFolder() {
     confirmText: 'Create',
     action: (name) =>
       run(async () => {
-        await api.mkdir(join(cwd.value, name));
+        const path = join(cwd.value, name);
+        await api.mkdir(path);
+        pushUndo({ type: 'mkdir', path });
         await load(cwd.value);
       }, `Created ${name}`),
   };
@@ -169,25 +323,56 @@ async function onPromptSubmit(value: string) {
   await action?.(value);
 }
 
-function remove(file: RemoteFile) {
-  if (!confirm(`Delete “${file.name}”? This cannot be undone.`)) return;
+function removeSelection() {
+  const targets = selectedFiles.value;
+  if (!targets.length) return;
+
+  const what = targets.length === 1 ? `“${targets[0].name}”` : `${targets.length} items`;
+  if (!confirm(`Delete ${what}?\n\nThis runs rm -rf on the server and cannot be undone.`)) return;
+
   run(async () => {
-    await api.remove([file.path]);
+    await api.remove(targets.map((f) => f.path));
     await load(cwd.value);
-  }, `Deleted ${file.name}`);
+  }, `Deleted ${what}`);
 }
 
-function paste() {
+function copySelection(mode: 'copy' | 'cut') {
+  const targets = selectedFiles.value;
+  if (!targets.length) return;
+  clipboard.value = { mode, files: [...targets] };
+  notify(`${mode === 'cut' ? 'Cut' : 'Copied'} ${targets.length} item(s)`);
+}
+
+async function paste() {
   const board = clipboard.value;
-  if (!board) return;
-  run(async () => {
+  if (!board?.files.length) return;
+  const dest = cwd.value;
+
+  await run(async () => {
+    // Note which names already exist, so undoing a copy only removes what the
+    // paste actually created rather than anything it overwrote.
+    const before = await api.list(dest);
+    const existing = new Set(before.files.map((f) => f.name));
+
     await api.paste(
       board.files.map((f) => f.path),
-      cwd.value,
+      dest,
       board.mode,
     );
-    if (board.mode === 'cut') clipboard.value = null;
-    await load(cwd.value);
+
+    if (board.mode === 'cut') {
+      pushUndo({
+        type: 'move',
+        moves: board.files.map((f) => ({ from: f.path, to: join(dest, f.name) })),
+      });
+      clipboard.value = null;
+    } else {
+      const created = board.files
+        .filter((f) => !existing.has(f.name))
+        .map((f) => join(dest, f.name));
+      pushUndo({ type: 'copy', created });
+    }
+    await load(dest);
   }, board.mode === 'cut' ? 'Moved' : 'Copied');
 }
 
@@ -200,6 +385,13 @@ async function copyPath(file: RemoteFile) {
   await copyToClipboard(file.path);
   notify('Path copied');
 }
+
+function setView(mode: ViewMode) {
+  view.value = mode;
+  prefs.setViewMode(mode);
+}
+
+// ----------------------------------------------------------------- uploads
 
 async function doUpload(items: UploadItem[]) {
   if (!items.length) return;
@@ -234,6 +426,8 @@ async function onDrop(event: DragEvent) {
   await doUpload(await itemsFromDrop(event.dataTransfer));
 }
 
+// -------------------------------------------------------------- fullscreen
+
 async function toggleFullscreen() {
   if (document.fullscreenElement) await document.exitFullscreen();
   else await document.documentElement.requestFullscreen();
@@ -243,8 +437,58 @@ function onFullscreenChange() {
   isFullscreen.value = Boolean(document.fullscreenElement);
 }
 
+// --------------------------------------------------------------- shortcuts
+
+function onKeydown(event: KeyboardEvent) {
+  if (!session.value || modalOpen.value) return;
+
+  // Never steal keys from a field the user is typing into.
+  const target = event.target as HTMLElement | null;
+  if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) {
+    return;
+  }
+
+  const ctrl = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+
+  if (ctrl && key === 'a') {
+    event.preventDefault();
+    selectAll();
+  } else if (ctrl && key === 'c') {
+    event.preventDefault();
+    copySelection('copy');
+  } else if (ctrl && key === 'x') {
+    event.preventDefault();
+    copySelection('cut');
+  } else if (ctrl && key === 'v') {
+    event.preventDefault();
+    paste();
+  } else if (ctrl && key === 'z') {
+    event.preventDefault();
+    undo();
+  } else if (event.key === 'Delete') {
+    event.preventDefault();
+    removeSelection();
+  } else if (event.key === 'F2') {
+    event.preventDefault();
+    if (onlySelected.value) askRename(onlySelected.value);
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    if (onlySelected.value) open(onlySelected.value);
+  } else if (event.key === 'Escape') {
+    if (menu.value) menu.value = null;
+    else selectedPaths.value = new Set();
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    step(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey);
+  } else if (event.key === '?') {
+    helpOpen.value = true;
+  }
+}
+
 onMounted(async () => {
   document.addEventListener('fullscreenchange', onFullscreenChange);
+  window.addEventListener('keydown', onKeydown);
   const restored = await api.restore();
   if (restored) {
     session.value = restored;
@@ -252,7 +496,10 @@ onMounted(async () => {
   }
 });
 
-onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenChange));
+onUnmounted(() => {
+  document.removeEventListener('fullscreenchange', onFullscreenChange);
+  window.removeEventListener('keydown', onKeydown);
+});
 </script>
 
 <template>
@@ -288,6 +535,25 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
 
         <div class="flex-1" />
 
+        <div class="mr-1 flex items-center rounded-md border border-slate-700 p-0.5">
+          <button
+            title="List view"
+            class="rounded p-1.5 transition"
+            :class="view === 'list' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'"
+            @click="setView('list')"
+          >
+            <v-icon name="fa-list-ul" scale="0.8" />
+          </button>
+          <button
+            title="Grid view"
+            class="rounded p-1.5 transition"
+            :class="view === 'grid' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'"
+            @click="setView('grid')"
+          >
+            <v-icon name="fa-th" scale="0.8" />
+          </button>
+        </div>
+
         <button
           class="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500"
           @click="uploadOpen = true"
@@ -309,6 +575,13 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
           <v-icon name="fa-sync-alt" scale="0.9" />
         </button>
         <button
+          title="Keyboard shortcuts (?)"
+          class="rounded-md p-2 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+          @click="helpOpen = true"
+        >
+          <v-icon name="fa-keyboard" scale="0.9" />
+        </button>
+        <button
           :title="isFullscreen ? 'Exit full screen' : 'Full screen'"
           class="rounded-md p-2 text-slate-400 transition hover:bg-slate-800 hover:text-white"
           @click="toggleFullscreen"
@@ -324,7 +597,9 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
         </button>
       </header>
 
-      <div class="flex shrink-0 items-center gap-1 border-b border-slate-800 bg-slate-900/50 px-2 py-1.5">
+      <div
+        class="flex shrink-0 items-center gap-1 border-b border-slate-800 bg-slate-900/50 px-2 py-1.5"
+      >
         <button
           :disabled="!parent"
           title="Up one level"
@@ -341,6 +616,15 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
           <v-icon name="fa-home" scale="0.85" />
         </button>
         <button
+          :disabled="!undoStack.length"
+          title="Undo (Ctrl+Z)"
+          class="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
+          @click="undo"
+        >
+          <v-icon name="fa-undo" scale="0.85" />
+        </button>
+
+        <button
           v-if="clipboard"
           class="ml-1 flex items-center gap-1.5 rounded-md border border-emerald-700/50 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-400 transition hover:bg-emerald-500/20"
           @click="paste"
@@ -349,6 +633,11 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
           Paste {{ clipboard.files.length }} item{{ clipboard.files.length === 1 ? '' : 's' }}
           ({{ clipboard.mode }})
         </button>
+
+        <span v-if="selectedPaths.size" class="ml-2 text-xs text-emerald-400">
+          {{ selectedPaths.size }} selected
+        </span>
+
         <span class="ml-auto pr-2 text-xs text-slate-600">
           {{ files.length }} item{{ files.length === 1 ? '' : 's' }}
         </span>
@@ -363,13 +652,17 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
         <FileList
           :files="files"
           :loading="loading"
-          :selected="selected"
+          :selected="selectedPaths"
           :cut-paths="cutPaths"
-          @select="selected = $event"
+          :view="view"
+          @select="onSelect"
           @open="open"
           @menu="
             (event, file) => {
-              selected = file;
+              if (!selectedPaths.has(file.path)) {
+                selectedPaths = new Set([file.path]);
+                anchor = files.indexOf(file);
+              }
               menu = { x: event.clientX, y: event.clientY, file };
             }
           "
@@ -382,25 +675,39 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
       :x="menu.x"
       :y="menu.y"
       :file="menu.file"
+      :count="selectedPaths.size"
       :can-paste="Boolean(clipboard)"
       @close="menu = null"
       @open="open"
-      @copy="clipboard = { mode: 'copy', files: [$event] }"
-      @cut="clipboard = { mode: 'cut', files: [$event] }"
+      @open-with="(file, app) => openWith(file, app, true)"
+      @copy="copySelection('copy')"
+      @cut="copySelection('cut')"
       @paste="paste"
       @rename="askRename"
       @download="download"
       @copy-path="copyPath"
-      @remove="remove"
+      @remove="removeSelection"
       @new-folder="askNewFolder"
       @upload="uploadOpen = true"
     />
 
-    <PreviewModal
-      v-if="preview"
-      :file="preview"
-      @close="preview = null"
+    <TextEditor
+      v-if="editorFile"
+      :file="editorFile"
+      @close="editorFile = null"
+      @saved="
+        notify(`Saved ${editorFile?.name}`);
+        load(cwd);
+      "
       @download="download"
+    />
+
+    <ImageViewer
+      v-if="imageFile"
+      :file="imageFile"
+      @close="imageFile = null"
+      @download="download"
+      @open-as-text="(file) => openWith(file, 'editor')"
     />
 
     <PromptDialog
@@ -421,6 +728,8 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
       @close="uploadOpen = false"
       @upload="doUpload"
     />
+
+    <ShortcutHelp v-if="helpOpen" @close="helpOpen = false" />
 
     <!-- Drop anywhere, not just inside the upload dialog. -->
     <div

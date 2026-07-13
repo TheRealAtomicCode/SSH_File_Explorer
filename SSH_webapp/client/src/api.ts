@@ -72,8 +72,13 @@ export function mkdir(path: string): Promise<void> {
   return request('/mkdir', { method: 'POST', body: json({ path }) });
 }
 
-export function remove(paths: string[]): Promise<void> {
-  return request('/delete', { method: 'POST', body: json({ paths }) });
+/** `recursive: false` maps to rmdir, which refuses to delete a non-empty directory. */
+export function remove(paths: string[], recursive = true): Promise<void> {
+  return request('/delete', { method: 'POST', body: json({ paths, recursive }) });
+}
+
+export function saveText(path: string, content: string): Promise<{ size: number }> {
+  return request('/save', { method: 'POST', body: json({ path, content }) });
 }
 
 export function paste(sources: string[], dest: string, mode: 'copy' | 'cut'): Promise<void> {
