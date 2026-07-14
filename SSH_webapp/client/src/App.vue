@@ -12,12 +12,13 @@ import ShortcutHelp from './components/ShortcutHelp.vue';
 import TextEditor from './components/TextEditor.vue';
 import UploadPanel from './components/UploadPanel.vue';
 import { itemsFromDrop } from './dnd';
-import { appFor, cdCommand, copyToClipboard, typeKey, typeLabel } from './files';
+import { appFor, cdCommand, copyToClipboard, normalizePathInput, typeKey, typeLabel } from './files';
 import * as prefs from './prefs';
 import type {
   Clipboard,
   Credentials,
   FileApp,
+  Listing,
   RemoteFile,
   Session,
   Toast,
@@ -58,6 +59,7 @@ const uploading = ref(false);
 const progress = ref(0);
 const dragging = ref(false);
 
+const pathBar = ref<{ startEdit: () => void } | null>(null);
 const view = ref<ViewMode>(prefs.viewMode());
 const isFullscreen = ref(false);
 const toasts = ref<Toast[]>([]);
@@ -104,17 +106,51 @@ async function run(action: () => Promise<void>, success?: string) {
   }
 }
 
+function applyListing(listing: Listing) {
+  cwd.value = listing.path;
+  parent.value = listing.parent;
+  files.value = listing.files;
+  selectedPaths.value = new Set();
+  anchor.value = -1;
+}
+
 async function load(path: string) {
   loading.value = true;
   try {
-    const listing = await api.list(path);
-    cwd.value = listing.path;
-    parent.value = listing.parent;
-    files.value = listing.files;
-    selectedPaths.value = new Set();
-    anchor.value = -1;
+    applyListing(await api.list(path));
   } catch (err) {
     fail(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+/** The path box. Accepts a pasted `cd '…'` line or a `~` path, and if the path
+ *  turns out to be a file, opens the folder holding it with the file selected. */
+async function goToPath(raw: string) {
+  const home = session.value?.home ?? '/';
+  const target = normalizePathInput(raw, home);
+  if (target === cwd.value) return;
+
+  loading.value = true;
+  try {
+    applyListing(await api.list(target));
+  } catch (err) {
+    const dir = dirname(target);
+    const name = basename(target);
+    const listing = dir === target ? null : await api.list(dir).catch(() => null);
+    const hit = listing?.files.find((f) => f.name === name);
+
+    // Only move if the file is really there — a typo must not silently land the
+    // user in the parent directory of a path that does not exist.
+    if (listing && hit) {
+      applyListing(listing);
+      selectedPaths.value = new Set([hit.path]);
+      anchor.value = files.value.indexOf(hit);
+      notify(`Selected ${hit.name}`);
+    } else {
+      fail(err);
+    }
   } finally {
     loading.value = false;
   }
@@ -386,6 +422,20 @@ async function copyPath(file: RemoteFile) {
   notify('Path copied');
 }
 
+/** The path-bar button: the selected paths if there are any, else the folder itself. */
+async function copyCurrentPath() {
+  const targets = selectedFiles.value;
+  if (!targets.length) {
+    await copyToClipboard(cwd.value);
+    notify(`Copied “${cwd.value}”`);
+    return;
+  }
+  await copyToClipboard(targets.map((f) => f.path).join('\n'));
+  notify(
+    targets.length === 1 ? `Copied “${targets[0].path}”` : `Copied ${targets.length} paths`,
+  );
+}
+
 function setView(mode: ViewMode) {
   view.value = mode;
   prefs.setViewMode(mode);
@@ -451,7 +501,10 @@ function onKeydown(event: KeyboardEvent) {
   const ctrl = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
 
-  if (ctrl && key === 'a') {
+  if (ctrl && key === 'l') {
+    event.preventDefault();
+    pathBar.value?.startEdit();
+  } else if (ctrl && key === 'a') {
     event.preventDefault();
     selectAll();
   } else if (ctrl && key === 'c') {
@@ -643,7 +696,15 @@ onUnmounted(() => {
         </span>
       </div>
 
-      <PathBar :path="cwd" @navigate="load" @copy-cd="copyCd" />
+      <PathBar
+        ref="pathBar"
+        :path="cwd"
+        :selection-count="selectedPaths.size"
+        @navigate="load"
+        @go="goToPath"
+        @copy-cd="copyCd"
+        @copy-path="copyCurrentPath"
+      />
 
       <div
         class="flex min-h-0 flex-1 flex-col"

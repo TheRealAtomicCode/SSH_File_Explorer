@@ -127,6 +127,32 @@ export function cdCommand(path: string): string {
   return /^[\w@%+=:,./-]+$/.test(path) ? `cd ${path}` : `cd '${path.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Cleans up whatever gets pasted into the path box. People paste a shell line as
+ * readily as a bare path — including the `cd '/var/log'` this app hands out — so
+ * strip a leading `cd`, surrounding quotes and a trailing slash, and expand `~`.
+ */
+export function normalizePathInput(raw: string, home: string): string {
+  let value = raw.trim();
+  if (!value) return home;
+
+  value = value.replace(/^cd\s+/i, '').trim();
+
+  const quote = value[0];
+  if ((quote === "'" || quote === '"') && value.endsWith(quote) && value.length > 1) {
+    value = value.slice(1, -1);
+    // Undo the '\'' dance that shell-quoting a single quote produces.
+    if (quote === "'") value = value.replace(/'\\''/g, "'");
+  }
+
+  if (value === '~') value = home;
+  else if (value.startsWith('~/')) value = `${home === '/' ? '' : home}${value.slice(1)}`;
+
+  // Keep a lone "/" but drop a trailing slash anywhere else.
+  if (value.length > 1) value = value.replace(/\/+$/, '');
+  return value || '/';
+}
+
 export async function copyToClipboard(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);

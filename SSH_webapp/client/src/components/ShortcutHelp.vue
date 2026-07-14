@@ -19,6 +19,7 @@ const GROUPS: { title: string; items: [string, string][] }[] = [
   {
     title: 'Files',
     items: [
+      ['Ctrl + L', 'Go to a path'],
       ['Ctrl + C', 'Copy selection'],
       ['Ctrl + X', 'Cut selection'],
       ['Ctrl + V', 'Paste here'],

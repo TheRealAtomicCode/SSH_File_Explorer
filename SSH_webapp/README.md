@@ -9,28 +9,28 @@ files or whole folders into an upload directory.
 
 ## Running
 
-Install once, at the repo root and in `client/`:
-
 ```bash
-npm install
-npm install --prefix client
+npm install     # also installs client/ dependencies
+npm start       # runs the backend AND the frontend together
 ```
 
-Then run both halves together:
+Open <http://localhost:5173>. Vite proxies `/api` to the backend on :3001, so there is
+nothing else to configure. Ctrl+C stops both.
+
+To run a half on its own:
 
 ```bash
-npm run dev:all      # API on :3001, web UI on :5173
-```
-
-Or in two terminals:
-
-```bash
-npm run dev          # backend  -> http://localhost:3001
+npm run dev:api      # backend  -> http://localhost:3001
 npm run dev:client   # frontend -> http://localhost:5173
 ```
 
-Open <http://localhost:5173>. Vite proxies `/api` to the backend, so there is nothing
-else to configure.
+| Script | What it does |
+| --- | --- |
+| `npm start` | Backend + frontend, both watching for changes |
+| `npm run dev:api` / `npm run dev:client` | One half only |
+| `npm run typecheck` | Typechecks backend and frontend |
+| `npm run build` | Compiles the backend to `dist/` and bundles the UI to `client/dist/` |
+| `npm run serve` | Serves the already-built backend from `dist/` |
 
 ## Using it
 
@@ -40,6 +40,8 @@ else to configure.
 | Open a folder | Double-click |
 | Edit a text file / view an image | Double-click |
 | Copy / cut / paste / rename / download / delete | Right-click, or the shortcuts below |
+| Jump to a path | **Go to path** (or `Ctrl+L`, or click the path bar), paste, Enter |
+| Copy the current path, or the selected paths | **Copy path** button in the path bar |
 | Copy the `cd` command for the current folder | **Copy cd** button in the path bar |
 | Upload | **Upload** button, or drag files/folders anywhere onto the window |
 | Switch list / grid view | Toggle in the header (remembered) |
@@ -54,6 +56,7 @@ Press `?` in the app for this list.
 
 | Key | Action |
 | --- | --- |
+| `Ctrl+L` | Go to a path |
 | `Click` / `Ctrl+Click` / `Shift+Click` | Select one / toggle one / select a range |
 | `Ctrl+A` | Select everything |
 | `↑` `↓`, `Shift+↑` `↓` | Move the selection / extend it |
@@ -81,6 +84,21 @@ Two cases are deliberately read-only, because saving would destroy data:
   binary cannot corrupt it.
 - **Files over 2 MB** — only the first 2 MB is read, so saving would truncate the rest.
 
+## The path box
+
+`Ctrl+L`, the **Go to path** button, or a click on the path bar turns the breadcrumbs into
+an input. Paste a path, press Enter, and you are there. It is forgiving about what you
+paste:
+
+- `cd '/var/log'` — a line copied out of this app (or your terminal) works as-is
+- `~/projects` — expands to your home directory
+- `/var/log/nginx/` — a trailing slash is fine
+- `/var/log/nginx/access.log` — a path to a *file* opens the folder holding it, with the
+  file selected
+
+A path that does not exist reports the error and leaves you where you were, rather than
+dumping you in some parent directory.
+
 ## Open with
 
 Each file type opens in a default app: images in the image viewer, and text, code and the
@@ -107,7 +125,9 @@ will keep opening that way.
 ## Production build
 
 ```bash
-npm run build                 # compiles the backend to dist/
-npm run build --prefix client # typechecks and bundles the UI to client/dist/
-npm start                     # serves the API from dist/
+npm run build   # backend -> dist/, UI -> client/dist/
+npm run serve   # serves the API from dist/
 ```
+
+`npm run serve` only runs the API; serve `client/dist/` with any static file server (and
+point its `/api` at the backend).

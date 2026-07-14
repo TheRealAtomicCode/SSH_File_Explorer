@@ -7,12 +7,15 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "dev": "tsx watch server/index.ts",
-    "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "concurrently -n api,web -c cyan,magenta -k \"npm run dev:api\" \"npm run dev:client\"",
+    "dev": "npm start",
+    "dev:all": "npm start",
+    "dev:api": "tsx watch server/index.ts",
     "dev:client": "npm --prefix client run dev",
-    "dev:all": "concurrently -n api,web -c cyan,magenta \"npm run dev\" \"npm run dev:client\""
+    "build": "tsc -p tsconfig.json && npm --prefix client run build",
+    "serve": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm --prefix client run typecheck",
+    "postinstall": "npm --prefix client install"
   },
   "dependencies": {
     "cors": "^2.8.5",

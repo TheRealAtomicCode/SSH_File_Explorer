@@ -143,6 +143,21 @@ app.get(
   asyncRoute(async (req, res) => {
     const session = req.session!;
     const dir = await realpath(session, remotePath(session, req.query.path));
+
+    // Check it really is a directory before reading it. Servers differ in how
+    // they answer an opendir on a regular file — some just never reply — so
+    // this is what keeps the request from hanging and gives a usable error.
+    const info = await stat(session, dir);
+    if (!info.isDirectory()) {
+      res.status(400).json({
+        error: 'Not a directory',
+        isFile: true,
+        parent: posix.dirname(dir),
+        name: posix.basename(dir),
+      });
+      return;
+    }
+
     const entries = await readdir(session, dir);
 
     const files = await Promise.all(
